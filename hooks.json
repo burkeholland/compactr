@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "type": "command",
+        "command": "node -e \"const fs=require('fs'),path=require('path'),cp=require('child_process');const action='hook-session-start';const input=fs.readFileSync(0,'utf8');const home=process.env.COPILOT_HOME||path.join(process.env.USERPROFILE||process.env.HOME||'', '.copilot');const roots=[path.join(home,'installed-plugins'),process.cwd()];function find(dir,depth=0){if(depth>7)return null;let entries;try{entries=fs.readdirSync(dir,{withFileTypes:true});}catch{return null;}if(entries.some(e=>e.name==='plugin.json')){try{const manifest=JSON.parse(fs.readFileSync(path.join(dir,'plugin.json'),'utf8'));if(manifest.name==='compactr')return path.join(dir,'skills','compactr','compactr.mjs');}catch{}}for(const e of entries){if(!e.isDirectory())continue;const name=e.name;if(name==='node_modules'||name==='.git')continue;const found=find(path.join(dir,name),depth+1);if(found)return found;}return null;}const script=roots.map(r=>find(r)).find(Boolean);if(!script)process.exit(0);const result=cp.spawnSync(process.execPath,[script,action],{input,stdio:['pipe','inherit','inherit']});process.exit(result.status||0);\"",
+        "timeoutSec": 5
+      }
+    ],
+    "postToolUse": [
+      {
+        "type": "command",
+        "matcher": "apply_patch|create|edit",
+        "command": "node -e \"const fs=require('fs'),path=require('path'),cp=require('child_process');const action='hook-post-tool-use';const input=fs.readFileSync(0,'utf8');const home=process.env.COPILOT_HOME||path.join(process.env.USERPROFILE||process.env.HOME||'', '.copilot');const roots=[path.join(home,'installed-plugins'),process.cwd()];function find(dir,depth=0){if(depth>7)return null;let entries;try{entries=fs.readdirSync(dir,{withFileTypes:true});}catch{return null;}if(entries.some(e=>e.name==='plugin.json')){try{const manifest=JSON.parse(fs.readFileSync(path.join(dir,'plugin.json'),'utf8'));if(manifest.name==='compactr')return path.join(dir,'skills','compactr','compactr.mjs');}catch{}}for(const e of entries){if(!e.isDirectory())continue;const name=e.name;if(name==='node_modules'||name==='.git')continue;const found=find(path.join(dir,name),depth+1);if(found)return found;}return null;}const script=roots.map(r=>find(r)).find(Boolean);if(!script)process.exit(0);const result=cp.spawnSync(process.execPath,[script,action],{input,stdio:['pipe','inherit','inherit']});process.exit(result.status||0);\"",
+        "timeoutSec": 3
+      }
+    ]
+  }
+}

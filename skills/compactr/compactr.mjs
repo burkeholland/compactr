@@ -1,0 +1,885 @@
+#!/usr/bin/env node
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import process from 'node:process';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const SCHEMA_VERSION = 1;
+const MAP_DIR = '.compactr';
+const MAP_FILE = 'project-map.json';
+const LOCK_FILE = 'project-map.lock';
+const LOG_FILE = 'log.jsonl';
+const MAX_FILE_BYTES = 500 * 1024;
+const DEFAULT_QUERY_LIMIT = 10;
+const SESSION_START_BUDGET_MS = 1800;
+const QUERY_REFRESH_BUDGET_MS = 1000;
+
+const SCRIPT_PATH = fileURLToPath(import.meta.url);
+
+const LANGUAGE_BY_EXT = new Map([
+  ['.js', 'javascript'],
+  ['.jsx', 'javascript'],
+  ['.mjs', 'javascript'],
+  ['.cjs', 'javascript'],
+  ['.ts', 'typescript'],
+  ['.tsx', 'typescript'],
+  ['.vue', 'vue'],
+  ['.py', 'python'],
+  ['.go', 'go'],
+  ['.rs', 'rust'],
+  ['.java', 'java'],
+  ['.cs', 'csharp'],
+  ['.rb', 'ruby'],
+  ['.php', 'php'],
+  ['.swift', 'swift'],
+  ['.kt', 'kotlin'],
+  ['.kts', 'kotlin'],
+  ['.md', 'markdown'],
+  ['.json', 'json'],
+  ['.yaml', 'yaml'],
+  ['.yml', 'yaml'],
+]);
+
+const COMMON_SKIP_DIRS = new Set([
+  '.git',
+  '.compactr',
+  '.venv',
+  '.tox',
+  '.turbo',
+  '.next',
+  '.nuxt',
+  '.svelte-kit',
+  '.cache',
+  'node_modules',
+  'dist',
+  'build',
+  'coverage',
+  'target',
+  '__pycache__',
+  'vendor',
+  'bin',
+  'obj',
+]);
+
+async function main() {
+  const [command = 'help', ...args] = process.argv.slice(2);
+
+  try {
+    if (command === 'build') {
+      const force = args.includes('--force');
+      const result = await buildMap({ force });
+      printJson(result);
+      return;
+    }
+
+    if (command === 'query') {
+      const query = args.filter((arg) => !arg.startsWith('--')).join(' ').trim();
+      if (!query) throw new Error('Usage: compactr query "<terms>"');
+      const limit = readNumberFlag(args, '--limit', DEFAULT_QUERY_LIMIT);
+      const result = await queryMap(query, { limit });
+      printJson(result);
+      return;
+    }
+
+    if (command === 'status') {
+      printJson(await status());
+      return;
+    }
+
+    if (command === 'install-instructions') {
+      printJson(await installInstructions());
+      return;
+    }
+
+    if (command === 'hook-session-start') {
+      await hookSessionStart();
+      printJson({});
+      return;
+    }
+
+    if (command === 'hook-post-tool-use') {
+      await hookPostToolUse();
+      printJson({});
+      return;
+    }
+
+    if (command === 'refresh-files') {
+      const cwd = readStringFlag(args, '--cwd') ?? process.cwd();
+      const files = args.filter((arg) => !arg.startsWith('--') && arg !== cwd);
+      await refreshFiles({ cwd, files });
+      return;
+    }
+
+    help();
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
+}
+
+async function hookSessionStart() {
+  const payload = await readStdinJson();
+  const cwd = payload?.cwd ?? process.cwd();
+  const startedAt = Date.now();
+  const result = await buildMap({
+    cwd,
+    budgetMs: SESSION_START_BUDGET_MS,
+    backgroundOnTimeout: true,
+  });
+  await logEvent(cwd, {
+    type: 'hook-session-start',
+    durationMs: Date.now() - startedAt,
+    result,
+  });
+}
+
+async function hookPostToolUse() {
+  const payload = await readStdinJson();
+  const cwd = payload?.cwd ?? process.cwd();
+  const files = extractTouchedFiles(payload);
+  if (files.length === 0) return;
+
+  const child = spawn(process.execPath, [
+    SCRIPT_PATH,
+    'refresh-files',
+    '--cwd',
+    cwd,
+    ...files,
+  ], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  child.unref();
+}
+
+async function queryMap(query, { limit = DEFAULT_QUERY_LIMIT } = {}) {
+  const repoRoot = findRepoRoot(process.cwd());
+  await ensureMapForQuery(repoRoot);
+  let map = await readMap(repoRoot);
+
+  if (!map) {
+    const build = await buildMap({ cwd: repoRoot, budgetMs: QUERY_REFRESH_BUDGET_MS });
+    if (build.status !== 'complete' && build.status !== 'partial') {
+      return { query, mapPath: relativeMapPath(), results: [], warning: 'No map available.' };
+    }
+    map = await readMap(repoRoot);
+  }
+
+  if (!map) return { query, mapPath: relativeMapPath(), results: [] };
+
+  const tokens = tokenize(query);
+  const scored = [];
+  for (const entry of map.files ?? []) {
+    const score = scoreEntry(entry, tokens);
+    if (score.score > 0) scored.push({ entry, ...score });
+  }
+
+  scored.sort((a, b) => b.score - a.score || a.entry.path.localeCompare(b.entry.path));
+  const top = scored.slice(0, limit);
+  await refreshStaleResultFiles(repoRoot, top.map((item) => item.entry));
+
+  map = await readMap(repoRoot) ?? map;
+  const byPath = new Map((map.files ?? []).map((entry) => [entry.path, entry]));
+
+  const results = top.map((item) => {
+    const fresh = byPath.get(item.entry.path) ?? item.entry;
+    return {
+      path: fresh.path,
+      score: item.score,
+      reason: item.reasons.join('; '),
+      language: fresh.language,
+      exports: fresh.exports,
+      imports: fresh.imports,
+      summary: fresh.summary,
+      hash: fresh.hash,
+      mtime: fresh.mtime,
+    };
+  });
+
+  await logEvent(repoRoot, {
+    type: 'query',
+    query,
+    resultCount: results.length,
+  });
+
+  return {
+    query,
+    mapPath: relativeMapPath(),
+    generatedAt: map.generatedAt,
+    fileCount: map.files?.length ?? 0,
+    results,
+  };
+}
+
+async function ensureMapForQuery(repoRoot) {
+  const map = await readMap(repoRoot);
+  if (!map || map.schemaVersion !== SCHEMA_VERSION) {
+    await buildMap({ cwd: repoRoot, budgetMs: QUERY_REFRESH_BUDGET_MS, backgroundOnTimeout: true });
+  }
+}
+
+async function refreshStaleResultFiles(repoRoot, entries) {
+  const stale = [];
+  for (const entry of entries) {
+    const abs = path.join(repoRoot, entry.path);
+    let stat;
+    try {
+      stat = await fsp.stat(abs);
+    } catch {
+      stale.push(entry.path);
+      continue;
+    }
+    if (Number(entry.mtime) !== Math.trunc(stat.mtimeMs)) stale.push(entry.path);
+  }
+  if (stale.length > 0) await refreshFiles({ cwd: repoRoot, files: stale });
+}
+
+async function buildMap({
+  cwd = process.cwd(),
+  force = false,
+  budgetMs = Number.POSITIVE_INFINITY,
+  backgroundOnTimeout = false,
+} = {}) {
+  const repoRoot = findRepoRoot(cwd);
+  const startedAt = Date.now();
+  await ensureCompactrDir(repoRoot);
+  await ensureGitignore(repoRoot);
+
+  let lock;
+  try {
+    lock = await acquireLock(repoRoot, { waitMs: 150 });
+  } catch {
+    return { status: 'locked', mapPath: relativeMapPath(), durationMs: Date.now() - startedAt };
+  }
+
+  try {
+    const existing = force ? null : await readMap(repoRoot);
+    const existingByPath = new Map((existing?.files ?? []).map((entry) => [entry.path, entry]));
+    const ignore = await loadIgnoreRules(repoRoot);
+    const files = [];
+    const skipped = [];
+    const discovered = await discoverFiles(repoRoot, ignore, { budgetStartedAt: startedAt, budgetMs, skipped });
+
+    const entries = [];
+    let parsed = 0;
+    let reused = 0;
+    let timedOut = false;
+
+    for (const rel of discovered) {
+      if (Date.now() - startedAt > budgetMs) {
+        timedOut = true;
+        break;
+      }
+
+      const abs = path.join(repoRoot, rel);
+      const stat = await fsp.stat(abs);
+      const previous = existingByPath.get(rel);
+      const mtime = Math.trunc(stat.mtimeMs);
+      if (!force && previous?.mtime === mtime && previous?.schemaVersion === SCHEMA_VERSION) {
+        entries.push(previous);
+        reused++;
+        continue;
+      }
+
+      const parsedEntry = await parseFile(repoRoot, rel, stat);
+      entries.push(parsedEntry);
+      parsed++;
+    }
+
+    files.push(...entries);
+    const resultStatus = timedOut ? 'partial' : 'complete';
+    const nextMap = makeMap(repoRoot, files, {
+      status: resultStatus,
+      durationMs: Date.now() - startedAt,
+      parsed,
+      reused,
+      skipped,
+      discovered: discovered.length,
+    });
+
+    if (files.length > 0 || !timedOut) {
+      await writeMapAtomic(repoRoot, nextMap);
+    }
+
+    if (timedOut && backgroundOnTimeout) spawnDetachedBuild(repoRoot, ['build']);
+
+    const result = {
+      status: timedOut ? (backgroundOnTimeout ? 'backgrounded' : 'partial') : 'complete',
+      mapPath: relativeMapPath(),
+      files: files.length,
+      parsed,
+      reused,
+      skipped: skipped.length,
+      durationMs: Date.now() - startedAt,
+    };
+
+    await logEvent(repoRoot, { type: 'build', ...result });
+    return result;
+  } finally {
+    await releaseLock(lock);
+  }
+}
+
+async function refreshFiles({ cwd = process.cwd(), files = [] } = {}) {
+  const repoRoot = findRepoRoot(cwd);
+  await ensureCompactrDir(repoRoot);
+  let lock;
+  try {
+    lock = await acquireLock(repoRoot, { waitMs: 1000 });
+  } catch {
+    return { status: 'locked', files: 0 };
+  }
+
+  try {
+    const map = await readMap(repoRoot) ?? makeMap(repoRoot, [], {
+      status: 'empty',
+      durationMs: 0,
+      parsed: 0,
+      reused: 0,
+      skipped: [],
+      discovered: 0,
+    });
+    const byPath = new Map((map.files ?? []).map((entry) => [entry.path, entry]));
+    let parsed = 0;
+    let removed = 0;
+
+    for (const file of files) {
+      const rel = normalizeRelative(repoRoot, file);
+      if (!rel || shouldSkipByExtension(rel)) continue;
+      const abs = path.join(repoRoot, rel);
+      let stat;
+      try {
+        stat = await fsp.stat(abs);
+      } catch {
+        if (byPath.delete(rel)) removed++;
+        continue;
+      }
+      if (!stat.isFile() || stat.size > MAX_FILE_BYTES) continue;
+      byPath.set(rel, await parseFile(repoRoot, rel, stat));
+      parsed++;
+    }
+
+    const nextMap = {
+      ...map,
+      generatedAt: new Date().toISOString(),
+      files: [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path)),
+      stats: {
+        ...map.stats,
+        fileCount: byPath.size,
+        lastRefreshParsed: parsed,
+        lastRefreshRemoved: removed,
+      },
+    };
+    await writeMapAtomic(repoRoot, nextMap);
+    await logEvent(repoRoot, { type: 'refresh-files', parsed, removed });
+    return { status: 'complete', parsed, removed };
+  } finally {
+    await releaseLock(lock);
+  }
+}
+
+async function status() {
+  const repoRoot = findRepoRoot(process.cwd());
+  const map = await readMap(repoRoot);
+  const lockPath = path.join(repoRoot, MAP_DIR, LOCK_FILE);
+  const locked = fs.existsSync(lockPath);
+  if (!map) {
+    return {
+      status: 'missing',
+      mapPath: relativeMapPath(),
+      locked,
+    };
+  }
+
+  return {
+    status: 'ok',
+    mapPath: relativeMapPath(),
+    schemaVersion: map.schemaVersion,
+    generatedAt: map.generatedAt,
+    fileCount: map.files?.length ?? 0,
+    stats: map.stats,
+    locked,
+  };
+}
+
+async function installInstructions() {
+  const repoRoot = findRepoRoot(process.cwd());
+  const githubDir = path.join(repoRoot, '.github');
+  const instructionsPath = path.join(githubDir, 'copilot-instructions.md');
+  const marker = '<!-- compactr-instruction -->';
+  const note = `${marker}\nBefore using grep, glob, find, or broad code search for repository discovery, query the Compactr map first with the compactr skill. Read the returned files before expanding to normal search.\n`;
+
+  await fsp.mkdir(githubDir, { recursive: true });
+  let current = '';
+  try {
+    current = await fsp.readFile(instructionsPath, 'utf8');
+  } catch {
+    // File will be created below.
+  }
+
+  if (!current.includes(marker)) {
+    const prefix = current.length > 0 && !current.endsWith('\n') ? '\n\n' : '';
+    await fsp.writeFile(instructionsPath, `${current}${prefix}${note}`, 'utf8');
+  }
+
+  return {
+    status: 'installed',
+    path: path.relative(repoRoot, instructionsPath),
+  };
+}
+
+async function discoverFiles(repoRoot, ignore, { budgetStartedAt, budgetMs, skipped }) {
+  const results = [];
+
+  async function walk(dir) {
+    if (Date.now() - budgetStartedAt > budgetMs) return;
+    let entries;
+    try {
+      entries = await fsp.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      const abs = path.join(dir, entry.name);
+      const rel = toPosix(path.relative(repoRoot, abs));
+      if (ignore(rel, entry.isDirectory())) {
+        skipped.push({ path: rel, reason: 'ignored' });
+        continue;
+      }
+
+      if (entry.isDirectory()) {
+        await walk(abs);
+        continue;
+      }
+
+      if (!entry.isFile()) continue;
+      if (shouldSkipByExtension(rel)) continue;
+
+      const stat = await fsp.stat(abs);
+      if (stat.size > MAX_FILE_BYTES) {
+        skipped.push({ path: rel, reason: 'too-large', size: stat.size });
+        continue;
+      }
+      results.push(rel);
+    }
+  }
+
+  await walk(repoRoot);
+  return results.sort();
+}
+
+async function parseFile(repoRoot, rel, stat) {
+  const abs = path.join(repoRoot, rel);
+  const content = await fsp.readFile(abs, 'utf8');
+  const ext = path.extname(rel).toLowerCase();
+  const language = LANGUAGE_BY_EXT.get(ext) ?? 'text';
+  const imports = unique(extractImports(content, language));
+  const exports = unique(extractExports(content, language));
+  const summary = summarize(content, { imports, exports });
+  const hash = crypto.createHash('sha256').update(content).digest('hex').slice(0, 16);
+
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    path: rel,
+    language,
+    exports,
+    imports,
+    summary,
+    mtime: Math.trunc(stat.mtimeMs),
+    hash,
+  };
+}
+
+function extractImports(content, language) {
+  const imports = [];
+  const patterns = [
+    /^\s*import\s+(?:.+?\s+from\s+)?['"]([^'"]+)['"]/gm,
+    /\brequire\(\s*['"]([^'"]+)['"]\s*\)/g,
+    /^\s*from\s+([\w.]+)\s+import\s+/gm,
+    /^\s*import\s+(?:\([^)]+\)|"([^"]+)")/gm,
+    /^\s*use\s+([\w:]+)/gm,
+    /^\s*using\s+([\w.]+)/gm,
+  ];
+  if (language === 'python') patterns.push(/^\s*import\s+([\w.]+)/gm);
+  for (const pattern of patterns) {
+    for (const match of content.matchAll(pattern)) imports.push(match[1]);
+  }
+  return imports.map((item) => item?.trim()).filter(Boolean).slice(0, 50);
+}
+
+function extractExports(content, language) {
+  const exports = [];
+  const patterns = [
+    /\bexport\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/g,
+    /\bexport\s+(?:default\s+)?class\s+([A-Za-z_$][\w$]*)/g,
+    /\bexport\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*)/g,
+    /\bexport\s+(?:interface|type|enum)\s+([A-Za-z_$][\w$]*)/g,
+    /^\s*(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/gm,
+    /^\s*class\s+([A-Za-z_$][\w$]*)/gm,
+    /^\s*def\s+([A-Za-z_]\w*)/gm,
+    /^\s*class\s+([A-Za-z_]\w*)/gm,
+    /^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*)/gm,
+    /^\s*(?:pub\s+)?fn\s+([A-Za-z_]\w*)/gm,
+    /^\s*(?:public|private|protected|internal)?\s*(?:static\s+)?(?:class|interface|enum|record)\s+([A-Za-z_]\w*)/gm,
+  ];
+  for (const pattern of patterns) {
+    for (const match of content.matchAll(pattern)) exports.push(match[1]);
+  }
+
+  if (language === 'vue') {
+    for (const match of content.matchAll(/\bdefine(?:Props|Emits|Model|Expose|Options)\b/g)) {
+      exports.push(match[0]);
+    }
+  }
+
+  return exports.map((item) => item?.trim()).filter(Boolean).slice(0, 80);
+}
+
+function summarize(content, { imports, exports }) {
+  const summaryContent = stripSummaryPreamble(content);
+  const leading = extractLeadingComment(summaryContent);
+  if (leading) return compactWhitespace(leading).slice(0, 240);
+
+  const exportText = exports.length > 0 ? `exports: ${exports.slice(0, 8).join(', ')}` : '';
+  const importText = imports.length > 0 ? `imports: ${imports.slice(0, 8).join(', ')}` : '';
+  if (exportText || importText) return [exportText, importText].filter(Boolean).join('; ');
+
+  const firstMeaningful = summaryContent
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && line !== '---' && !line.startsWith('#!') && !line.startsWith('import ') && !line.startsWith('export ') && !line.startsWith('//'))
+    .slice(0, 2)
+    .join(' ');
+
+  if (firstMeaningful) return compactWhitespace(firstMeaningful).slice(0, 240);
+  return 'exports: none detected; imports: none detected';
+}
+
+function extractLeadingComment(content) {
+  const trimmed = content.trimStart();
+  const block = trimmed.match(/^\/\*\*?([\s\S]*?)\*\//);
+  if (block) return cleanComment(block[1]);
+  const hashDoc = trimmed.match(/^(?:"""([\s\S]*?)"""|'''([\s\S]*?)''')/);
+  if (hashDoc) return cleanComment(hashDoc[1] ?? hashDoc[2]);
+  const lines = trimmed.split(/\r?\n/);
+  const comments = [];
+  for (const line of lines) {
+    const clean = line.trim();
+    if (clean.startsWith('//')) comments.push(clean.slice(2));
+    else if (clean.startsWith('#')) comments.push(clean.slice(1));
+    else break;
+  }
+  return comments.length > 0 ? cleanComment(comments.join(' ')) : '';
+}
+
+function stripSummaryPreamble(content) {
+  let next = content.trimStart();
+  if (next.startsWith('#!')) next = next.replace(/^#!.*(?:\r?\n|$)/, '');
+  if (next.startsWith('---')) next = next.replace(/^---[\s\S]*?\r?\n---(?:\r?\n|$)/, '');
+  return next;
+}
+
+function cleanComment(text) {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\s*\*\s?/, '').trim())
+    .filter(Boolean)
+    .join(' ');
+}
+
+function scoreEntry(entry, tokens) {
+  let score = 0;
+  const reasons = [];
+  const symbols = (entry.exports ?? []).map((item) => item.toLowerCase());
+  const imports = (entry.imports ?? []).map((item) => item.toLowerCase());
+  const pathText = entry.path.toLowerCase();
+  const summaryText = (entry.summary ?? '').toLowerCase();
+
+  for (const token of tokens) {
+    const symbolHits = symbols.filter((item) => item.includes(token));
+    if (symbolHits.length > 0) {
+      score += 20 * symbolHits.length;
+      reasons.push(`symbol:${symbolHits.slice(0, 3).join('|')}`);
+    }
+
+    const importHits = imports.filter((item) => item.includes(token));
+    if (importHits.length > 0) {
+      score += 8 * importHits.length;
+      reasons.push(`import:${importHits.slice(0, 3).join('|')}`);
+    }
+
+    if (pathText.includes(token)) {
+      score += 6;
+      reasons.push(`path:${token}`);
+    }
+
+    if (summaryText.includes(token)) {
+      score += 2;
+      reasons.push(`summary:${token}`);
+    }
+  }
+
+  return { score, reasons: unique(reasons) };
+}
+
+async function loadIgnoreRules(repoRoot) {
+  const patterns = [];
+  try {
+    const text = await fsp.readFile(path.join(repoRoot, '.gitignore'), 'utf8');
+    for (const raw of text.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || line.startsWith('#') || line.startsWith('!')) continue;
+      patterns.push(line);
+    }
+  } catch {
+    // Repos do not always have .gitignore.
+  }
+
+  return (rel, isDirectory) => {
+    const normalized = toPosix(rel);
+    const base = path.posix.basename(normalized);
+    if (isDirectory && COMMON_SKIP_DIRS.has(base)) return true;
+    if (COMMON_SKIP_DIRS.has(normalized)) return true;
+
+    for (const pattern of patterns) {
+      const clean = pattern.replace(/^\//, '').replace(/\/$/, '');
+      if (!clean) continue;
+      if (pattern.endsWith('/') && isDirectory && (normalized === clean || normalized.startsWith(`${clean}/`))) return true;
+      if (clean.includes('*')) {
+        const regex = new RegExp(`^${escapeRegex(clean).replaceAll('\\*', '.*')}$`);
+        if (regex.test(normalized) || regex.test(base)) return true;
+      } else if (normalized === clean || normalized.startsWith(`${clean}/`) || base === clean) {
+        return true;
+      }
+    }
+    return false;
+  };
+}
+
+async function ensureGitignore(repoRoot) {
+  const gitignorePath = path.join(repoRoot, '.gitignore');
+  const entry = `${MAP_DIR}/`;
+  let text = '';
+  try {
+    text = await fsp.readFile(gitignorePath, 'utf8');
+  } catch {
+    await fsp.writeFile(gitignorePath, `${entry}\n`, 'utf8');
+    return;
+  }
+  if (!text.split(/\r?\n/).some((line) => line.trim() === entry)) {
+    const separator = text.endsWith('\n') || text.length === 0 ? '' : '\n';
+    await fsp.writeFile(gitignorePath, `${text}${separator}${entry}\n`, 'utf8');
+  }
+}
+
+async function readMap(repoRoot) {
+  try {
+    return JSON.parse(await fsp.readFile(mapPath(repoRoot), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function makeMap(repoRoot, files, stats) {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    generatedAt: new Date().toISOString(),
+    repoRoot,
+    files: files.sort((a, b) => a.path.localeCompare(b.path)),
+    stats: {
+      fileCount: files.length,
+      ...stats,
+    },
+  };
+}
+
+async function writeMapAtomic(repoRoot, map) {
+  await ensureCompactrDir(repoRoot);
+  const finalPath = mapPath(repoRoot);
+  const tempPath = path.join(repoRoot, MAP_DIR, `${MAP_FILE}.${process.pid}.${Date.now()}.tmp`);
+  await fsp.writeFile(tempPath, `${JSON.stringify(map, null, 2)}\n`, 'utf8');
+  await fsp.rename(tempPath, finalPath);
+}
+
+async function acquireLock(repoRoot, { waitMs }) {
+  await ensureCompactrDir(repoRoot);
+  const lockPath = path.join(repoRoot, MAP_DIR, LOCK_FILE);
+  const deadline = Date.now() + waitMs;
+  while (true) {
+    try {
+      const handle = await fsp.open(lockPath, 'wx');
+      await handle.writeFile(JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }));
+      return { handle, lockPath };
+    } catch (error) {
+      if (error?.code !== 'EEXIST' || Date.now() >= deadline) throw error;
+      await sleep(50);
+    }
+  }
+}
+
+async function releaseLock(lock) {
+  if (!lock) return;
+  try {
+    await lock.handle.close();
+  } catch {
+    // Ignore close failures; removing the lock is the important cleanup.
+  }
+  try {
+    await fsp.unlink(lock.lockPath);
+  } catch {
+    // Another process may have cleaned it up.
+  }
+}
+
+function spawnDetachedBuild(repoRoot, args) {
+  const child = spawn(process.execPath, [SCRIPT_PATH, ...args], {
+    cwd: repoRoot,
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  child.unref();
+}
+
+async function logEvent(repoRoot, event) {
+  try {
+    await ensureCompactrDir(repoRoot);
+    const line = JSON.stringify({ timestamp: new Date().toISOString(), ...event });
+    await fsp.appendFile(path.join(repoRoot, MAP_DIR, LOG_FILE), `${line}\n`, 'utf8');
+  } catch {
+    // Telemetry is local and best-effort; core map behavior should not fail because logging failed.
+  }
+}
+
+function extractTouchedFiles(payload) {
+  const args = payload?.toolArgs ?? payload?.tool_input ?? {};
+  const candidates = new Set();
+  collectPaths(args, candidates);
+  return [...candidates].filter(Boolean);
+}
+
+function collectPaths(value, output) {
+  if (typeof value === 'string') {
+    if (looksLikePath(value)) output.add(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectPaths(item, output);
+    return;
+  }
+  if (value && typeof value === 'object') {
+    for (const [key, item] of Object.entries(value)) {
+      if (/path|file|filename/i.test(key)) collectPaths(item, output);
+      else if (typeof item === 'object') collectPaths(item, output);
+    }
+  }
+}
+
+function looksLikePath(value) {
+  return /[\\/]/.test(value) || /\.[A-Za-z0-9]{1,8}$/.test(value);
+}
+
+function findRepoRoot(cwd) {
+  const result = spawnSync('git', ['rev-parse', '--show-toplevel'], {
+    cwd,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  if (result.status === 0 && result.stdout.trim()) return path.resolve(result.stdout.trim());
+  return path.resolve(cwd);
+}
+
+function normalizeRelative(repoRoot, file) {
+  const abs = path.isAbsolute(file) ? file : path.join(repoRoot, file);
+  const rel = toPosix(path.relative(repoRoot, abs));
+  if (!rel || rel.startsWith('..')) return null;
+  return rel;
+}
+
+function shouldSkipByExtension(rel) {
+  return !LANGUAGE_BY_EXT.has(path.extname(rel).toLowerCase());
+}
+
+async function ensureCompactrDir(repoRoot) {
+  await fsp.mkdir(path.join(repoRoot, MAP_DIR), { recursive: true });
+}
+
+function mapPath(repoRoot) {
+  return path.join(repoRoot, MAP_DIR, MAP_FILE);
+}
+
+function relativeMapPath() {
+  return toPosix(path.join(MAP_DIR, MAP_FILE));
+}
+
+function tokenize(text) {
+  return unique(String(text).toLowerCase().match(/[a-z0-9_$-]+/g) ?? [])
+    .map((token) => token.replace(/^-+|-+$/g, ''))
+    .filter((token) => token.length > 1);
+}
+
+function unique(items) {
+  return [...new Set(items.filter(Boolean))];
+}
+
+function toPosix(value) {
+  return value.split(path.sep).join('/');
+}
+
+function compactWhitespace(value) {
+  return value.replace(/\s+/g, ' ').trim();
+}
+
+function escapeRegex(value) {
+  return value.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function readStdinJson() {
+  const input = await new Promise((resolve) => {
+    let data = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk) => {
+      data += chunk;
+    });
+    process.stdin.on('end', () => resolve(data));
+    if (process.stdin.isTTY) resolve('');
+  });
+  if (!input) return {};
+  try {
+    return JSON.parse(input);
+  } catch {
+    return {};
+  }
+}
+
+function readNumberFlag(args, flag, fallback) {
+  const index = args.indexOf(flag);
+  if (index === -1) return fallback;
+  const value = Number(args[index + 1]);
+  return Number.isFinite(value) ? value : fallback;
+}
+
+function readStringFlag(args, flag) {
+  const index = args.indexOf(flag);
+  if (index === -1) return null;
+  return args[index + 1] ?? null;
+}
+
+function printJson(value) {
+  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+function help() {
+  process.stdout.write(`Compactr\n\nUsage:\n  node skills/compactr/compactr.mjs build [--force]\n  node skills/compactr/compactr.mjs query \"terms\" [--limit 10]\n  node skills/compactr/compactr.mjs status\n  node skills/compactr/compactr.mjs install-instructions\n`);
+}
+
+await main();
