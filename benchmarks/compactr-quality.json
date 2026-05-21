@@ -1,0 +1,22 @@
+[
+  {
+    "query": "query map",
+    "searchTerm": "queryMap",
+    "relevant": ["skills/compactr/compactr.mjs"]
+  },
+  {
+    "query": "compactr benchmark",
+    "searchTerm": "benchmark",
+    "relevant": ["benchmarks/token-benchmark.mjs"]
+  },
+  {
+    "query": "install instructions",
+    "searchTerm": "installInstructions",
+    "relevant": ["skills/compactr/compactr.mjs"]
+  },
+  {
+    "query": "quality benchmark",
+    "searchTerm": "quality",
+    "relevant": ["benchmarks/quality-benchmark.mjs"]
+  }
+]

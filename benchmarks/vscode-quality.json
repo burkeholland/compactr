@@ -1,0 +1,71 @@
+[
+  {
+    "query": "extension host activation",
+    "searchTerm": "extensionHost",
+    "relevant": [
+      "src/vs/workbench/api/common/extensionHostMain.ts",
+      "src/vs/workbench/services/extensions/common/extensionHostManager.ts"
+    ],
+    "acceptableDirs": [
+      "src/vs/workbench/api",
+      "src/vs/workbench/services/extensions"
+    ]
+  },
+  {
+    "query": "debug adapter protocol",
+    "searchTerm": "debugProtocol",
+    "relevant": ["src/vs/workbench/contrib/debug/common/debugProtocol.d.ts"],
+    "acceptableDirs": ["src/vs/workbench/contrib/debug"]
+  },
+  {
+    "query": "file explorer tree view",
+    "searchTerm": "explorerView",
+    "relevant": [
+      "src/vs/workbench/contrib/files/browser/views/explorerView.ts",
+      "src/vs/workbench/contrib/files/browser/views/explorerViewer.ts"
+    ],
+    "acceptableDirs": ["src/vs/workbench/contrib/files"]
+  },
+  {
+    "query": "settings sync service",
+    "searchTerm": "settingsSync",
+    "relevant": [
+      "src/vs/platform/userDataSync/common/settingsSync.ts",
+      "src/vs/platform/userDataSync/common/userDataSync.ts"
+    ],
+    "acceptableDirs": ["src/vs/platform/userDataSync"]
+  },
+  {
+    "query": "notebook cell execution",
+    "searchTerm": "NotebookCellExecution",
+    "relevant": [
+      "src/vs/workbench/contrib/notebook/common/notebookExecutionStateService.ts",
+      "src/vs/workbench/contrib/notebook/browser/services/notebookExecutionServiceImpl.ts"
+    ],
+    "acceptableDirs": ["src/vs/workbench/contrib/notebook"]
+  },
+  {
+    "query": "terminal shell integration",
+    "searchTerm": "shellIntegration",
+    "relevant": [
+      "src/vs/workbench/api/common/extHostTerminalShellIntegration.ts",
+      "src/vs/platform/terminal/common/xterm/shellIntegrationAddon.ts"
+    ],
+    "acceptableDirs": ["src/vs/workbench/contrib/terminal", "src/vs/workbench/api", "src/vs/platform/terminal"]
+  },
+  {
+    "query": "workspace trust",
+    "searchTerm": "workspaceTrust",
+    "relevant": [
+      "src/vs/workbench/services/workspaces/common/workspaceTrust.ts",
+      "src/vs/platform/workspace/common/workspaceTrust.ts"
+    ],
+    "acceptableDirs": ["src/vs/workbench/services/workspaces", "src/vs/platform/workspace"]
+  },
+  {
+    "query": "theme color registry",
+    "searchTerm": "colorRegistry",
+    "relevant": ["src/vs/platform/theme/common/colorRegistry.ts"],
+    "acceptableDirs": ["src/vs/platform/theme"]
+  }
+]

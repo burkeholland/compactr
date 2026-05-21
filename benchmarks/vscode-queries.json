@@ -1,0 +1,12 @@
+[
+  "extension host activation",
+  "debug adapter protocol",
+  "text editor decorations",
+  "file explorer tree view",
+  "settings sync service",
+  "notebook cell execution",
+  "language server completion",
+  "terminal shell integration",
+  "workspace trust",
+  "theme color registry"
+]

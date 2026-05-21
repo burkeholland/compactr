@@ -13,7 +13,9 @@ const MAP_FILE = 'project-map.json';
 const LOCK_FILE = 'project-map.lock';
 const LOG_FILE = 'log.jsonl';
 const MAX_FILE_BYTES = 500 * 1024;
-const DEFAULT_QUERY_LIMIT = 10;
+const DEFAULT_QUERY_LIMIT = 5;
+const SUMMARY_OUTPUT_CHARS = 80;
+const GENERIC_QUERY_TOKENS = new Set(['file', 'files', 'code', 'source']);
 const SESSION_START_BUDGET_MS = 1800;
 const QUERY_REFRESH_BUDGET_MS = 1000;
 
@@ -76,11 +78,10 @@ async function main() {
     }
 
     if (command === 'query') {
-      const query = args.filter((arg) => !arg.startsWith('--')).join(' ').trim();
+      const { query, limit, verbose, pretty } = parseQueryArgs(args);
       if (!query) throw new Error('Usage: compactr query "<terms>"');
-      const limit = readNumberFlag(args, '--limit', DEFAULT_QUERY_LIMIT);
-      const result = await queryMap(query, { limit });
-      printJson(result);
+      const result = await queryMap(query, { limit, verbose });
+      printJson(result, { pretty });
       return;
     }
 
@@ -156,7 +157,7 @@ async function hookPostToolUse() {
   child.unref();
 }
 
-async function queryMap(query, { limit = DEFAULT_QUERY_LIMIT } = {}) {
+async function queryMap(query, { limit = DEFAULT_QUERY_LIMIT, verbose = false } = {}) {
   const repoRoot = findRepoRoot(process.cwd());
   await ensureMapForQuery(repoRoot);
   let map = await readMap(repoRoot);
@@ -164,22 +165,23 @@ async function queryMap(query, { limit = DEFAULT_QUERY_LIMIT } = {}) {
   if (!map) {
     const build = await buildMap({ cwd: repoRoot, budgetMs: QUERY_REFRESH_BUDGET_MS });
     if (build.status !== 'complete' && build.status !== 'partial') {
-      return { query, mapPath: relativeMapPath(), results: [], warning: 'No map available.' };
+      return emptyQueryResult(query, 'No map available.', verbose);
     }
     map = await readMap(repoRoot);
   }
 
-  if (!map) return { query, mapPath: relativeMapPath(), results: [] };
+  if (!map) return emptyQueryResult(query, null, verbose);
 
   const tokens = tokenize(query);
+  const tokenStats = computeTokenStats(map.files ?? [], tokens);
   const scored = [];
   for (const entry of map.files ?? []) {
-    const score = scoreEntry(entry, tokens);
+    const score = scoreEntry(entry, tokens, tokenStats);
     if (score.score > 0) scored.push({ entry, ...score });
   }
 
   scored.sort((a, b) => b.score - a.score || a.entry.path.localeCompare(b.entry.path));
-  const top = scored.slice(0, limit);
+  const top = chooseQueryResults(scored, limit);
   await refreshStaleResultFiles(repoRoot, top.map((item) => item.entry));
 
   map = await readMap(repoRoot) ?? map;
@@ -205,6 +207,25 @@ async function queryMap(query, { limit = DEFAULT_QUERY_LIMIT } = {}) {
     query,
     resultCount: results.length,
   });
+
+  if (!verbose) {
+    const read = top.map((item) => {
+      const fresh = byPath.get(item.entry.path) ?? item.entry;
+      const summary = compactSummary(fresh.summary);
+      return {
+        path: fresh.path,
+        why: compactReason(item.reasons),
+        ...(summary ? { summary } : {}),
+      };
+    });
+    const output = { read };
+    if (read.length === 0) {
+      output.note = 'No Compactr matches; use grep or normal search.';
+    } else if (scored.length > 0 && scored[0].score < 6) {
+      output.note = 'Low-confidence Compactr matches; read these first, then use grep or normal search if they do not explain the task.';
+    }
+    return output;
+  }
 
   return {
     query,
@@ -411,7 +432,7 @@ async function installInstructions() {
   const githubDir = path.join(repoRoot, '.github');
   const instructionsPath = path.join(githubDir, 'copilot-instructions.md');
   const marker = '<!-- compactr-instruction -->';
-  const note = `${marker}\nBefore using grep, glob, find, or broad code search for repository discovery, query the Compactr map first with the compactr skill. Read the returned files before expanding to normal search.\n`;
+  const note = `${marker}\nBefore using grep, glob, find, or broad code search for semantic repository discovery, query the Compactr map first with the compactr skill. If Compactr returns files, read them first. If it returns no files, low-confidence results, or files that do not explain the task, immediately expand to normal search.\n`;
 
   await fsp.mkdir(githubDir, { recursive: true });
   let current = '';
@@ -592,39 +613,117 @@ function cleanComment(text) {
     .join(' ');
 }
 
-function scoreEntry(entry, tokens) {
+function computeTokenStats(entries, tokens) {
+  const total = Math.max(1, entries.length);
+  const stats = new Map();
+  for (const token of tokens) {
+    const documentFrequency = entries.filter((entry) => entryContainsToken(entry, token)).length;
+    const weight = Math.max(0.25, Math.log((total + 1) / (documentFrequency + 1)) + 0.5);
+    stats.set(token, { documentFrequency, weight });
+  }
+  return stats;
+}
+
+function entryContainsToken(entry, token) {
+  const text = [
+    entry.path,
+    entry.summary,
+    ...(entry.exports ?? []),
+    ...(entry.imports ?? []),
+  ].join('\n').toLowerCase();
+  return text.includes(token);
+}
+
+function scoreEntry(entry, tokens, tokenStats = new Map()) {
   let score = 0;
   const reasons = [];
   const symbols = (entry.exports ?? []).map((item) => item.toLowerCase());
   const imports = (entry.imports ?? []).map((item) => item.toLowerCase());
   const pathText = entry.path.toLowerCase();
   const summaryText = (entry.summary ?? '').toLowerCase();
+  const hasDistinctiveTokens = tokens.some((token) => !GENERIC_QUERY_TOKENS.has(token));
+  let matchedDistinctiveToken = false;
 
   for (const token of tokens) {
+    const generic = GENERIC_QUERY_TOKENS.has(token);
+    const tokenWeight = tokenStats.get(token)?.weight ?? 1;
     const symbolHits = symbols.filter((item) => item.includes(token));
     if (symbolHits.length > 0) {
-      score += 20 * symbolHits.length;
-      reasons.push(`symbol:${symbolHits.slice(0, 3).join('|')}`);
+      if (!generic) matchedDistinctiveToken = true;
+      score += (generic ? 2 : 20) * Math.min(symbolHits.length, 1) * tokenWeight;
+      if (!generic || !hasDistinctiveTokens) reasons.push(`symbol:${symbolHits.slice(0, 3).join('|')}`);
     }
 
     const importHits = imports.filter((item) => item.includes(token));
     if (importHits.length > 0) {
-      score += 8 * importHits.length;
-      reasons.push(`import:${importHits.slice(0, 3).join('|')}`);
+      if (!generic) matchedDistinctiveToken = true;
+      score += (generic ? 1 : 8) * Math.min(importHits.length, 2) * tokenWeight;
+      if (!generic || !hasDistinctiveTokens) reasons.push(`import:${importHits.slice(0, 3).join('|')}`);
     }
 
     if (pathText.includes(token)) {
-      score += 6;
-      reasons.push(`path:${token}`);
+      if (!generic) matchedDistinctiveToken = true;
+      score += (generic ? 1 : 12) * tokenWeight;
+      if (!generic || !hasDistinctiveTokens) reasons.push(`path:${token}`);
     }
 
     if (summaryText.includes(token)) {
-      score += 2;
-      reasons.push(`summary:${token}`);
+      if (!generic) matchedDistinctiveToken = true;
+      score += (generic ? 1 : 2) * tokenWeight;
+      if (!generic || !hasDistinctiveTokens) reasons.push(`summary:${token}`);
     }
   }
 
-  return { score, reasons: unique(reasons) };
+  if (hasDistinctiveTokens && !matchedDistinctiveToken) return { score: 0, reasons: [] };
+  return { score: Math.round(score), reasons: unique(reasons) };
+}
+
+function emptyQueryResult(query, warning, verbose) {
+  if (verbose) {
+    return {
+      query,
+      mapPath: relativeMapPath(),
+      results: [],
+      ...(warning ? { warning } : {}),
+    };
+  }
+  return { read: [], note: warning ?? 'No Compactr matches; use grep or normal search.' };
+}
+
+function chooseQueryResults(scored, limit) {
+  if (scored.length === 0) return [];
+  const requested = Math.max(1, limit);
+  const topScore = scored[0].score;
+  const maxResults = topScore >= 20 ? 3 : topScore >= 8 ? 4 : 2;
+  const threshold = topScore >= 20
+    ? Math.max(12, topScore * 0.65)
+    : topScore >= 8
+      ? Math.max(6, topScore * 0.55)
+      : 1;
+  const selected = scored
+    .filter((item) => item.score >= threshold)
+    .slice(0, Math.min(requested, maxResults));
+  return selected.length > 0 ? selected : scored.slice(0, 1);
+}
+
+function compactReason(reasons) {
+  const compacted = reasons
+    .slice(0, 3)
+    .map((reason) => {
+      const [kind, values = ''] = reason.split(':');
+      const compactValues = values.split('|').slice(0, 2).join('|');
+      return compactValues ? `${kind}:${compactValues}` : kind;
+    });
+  const strong = compacted.filter((reason) => !reason.startsWith('summary:'));
+  return unique(strong.length > 0 ? strong : compacted).slice(0, 2).join('; ');
+}
+
+function compactSummary(summary) {
+  const text = compactWhitespace(summary ?? '');
+  if (!text || /^(?:exports|imports):/.test(text)) return '';
+  return text.length > SUMMARY_OUTPUT_CHARS
+    ? `${text.slice(0, SUMMARY_OUTPUT_CHARS - 1)}…`
+    : text;
 }
 
 async function loadIgnoreRules(repoRoot) {
@@ -836,7 +935,7 @@ function compactWhitespace(value) {
 }
 
 function escapeRegex(value) {
-  return value.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 function sleep(ms) {
@@ -861,6 +960,36 @@ async function readStdinJson() {
   }
 }
 
+function parseQueryArgs(args) {
+  const terms = [];
+  let limit = DEFAULT_QUERY_LIMIT;
+  let verbose = false;
+  let pretty = false;
+
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === '--limit') {
+      const value = Number(args[++index]);
+      if (Number.isFinite(value)) limit = value;
+    } else if (arg === '--verbose') {
+      verbose = true;
+    } else if (arg === '--pretty') {
+      pretty = true;
+    } else if (arg.startsWith('--')) {
+      throw new Error(`Unknown query option: ${arg}`);
+    } else {
+      terms.push(arg);
+    }
+  }
+
+  return {
+    query: terms.join(' ').trim(),
+    limit,
+    verbose,
+    pretty,
+  };
+}
+
 function readNumberFlag(args, flag, fallback) {
   const index = args.indexOf(flag);
   if (index === -1) return fallback;
@@ -874,12 +1003,12 @@ function readStringFlag(args, flag) {
   return args[index + 1] ?? null;
 }
 
-function printJson(value) {
-  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+function printJson(value, { pretty = true } = {}) {
+  process.stdout.write(`${JSON.stringify(value, null, pretty ? 2 : 0)}\n`);
 }
 
 function help() {
-  process.stdout.write(`Compactr\n\nUsage:\n  node skills/compactr/compactr.mjs build [--force]\n  node skills/compactr/compactr.mjs query \"terms\" [--limit 10]\n  node skills/compactr/compactr.mjs status\n  node skills/compactr/compactr.mjs install-instructions\n`);
+  process.stdout.write(`Compactr\n\nUsage:\n  node skills/compactr/compactr.mjs build [--force]\n  node skills/compactr/compactr.mjs query \"terms\" [--limit 5] [--verbose] [--pretty]\n  node skills/compactr/compactr.mjs status\n  node skills/compactr/compactr.mjs install-instructions\n`);
 }
 
 await main();
