@@ -1,0 +1,91 @@
+[
+  {
+    "id": "auth-session-flow",
+    "kind": "trace",
+    "query": "How are GitHub OAuth JWT sessions created and verified?",
+    "searchTerm": "createSessionToken",
+    "relevant": ["lib/auth.ts"],
+    "acceptableDirs": ["app/api/auth", "lib"]
+  },
+  {
+    "id": "publish-list-flow",
+    "kind": "trace",
+    "query": "Where does publishing a URL list validate slugs, normalize URLs, reserve the slug, and create list records?",
+    "searchTerm": "reserveSlug",
+    "relevant": ["app/api/lists/route.ts", "lib/rtdb.ts", "lib/slug.ts", "lib/url.ts"],
+    "acceptableDirs": ["app/api/lists", "lib"]
+  },
+  {
+    "id": "og-ssrf-debug",
+    "kind": "debug",
+    "query": "How is Open Graph metadata scraped safely without allowing private network URLs?",
+    "searchTerm": "validateUrlNotPrivate",
+    "relevant": ["lib/og-scraper.ts", "app/api/og/route.ts"],
+    "acceptableDirs": ["lib", "app/api/og"]
+  },
+  {
+    "id": "analytics-reporting-flow",
+    "kind": "trace",
+    "query": "Where are analytics page views and link clicks recorded and summarized?",
+    "searchTerm": "recordPageView",
+    "relevant": ["lib/analytics.ts", "app/api/analytics/route.ts"],
+    "acceptableDirs": ["lib", "app/api/analytics"]
+  },
+  {
+    "id": "drag-reorder-ui",
+    "kind": "trace",
+    "query": "Where is drag and drop reordering implemented for links in a list?",
+    "searchTerm": "SortableLinkList",
+    "relevant": ["components/sortable-link-list.tsx"],
+    "acceptableDirs": ["components"]
+  },
+  {
+    "id": "add-link-notes-feature",
+    "kind": "feature",
+    "query": "Plan adding a private note field to each saved link that authors can edit in compose mode but visitors never see on the public list.",
+    "searchTerm": "DraftLink",
+    "relevant": [
+      "lib/types.ts",
+      "lib/schemas/shared.ts",
+      "components/link-card.tsx",
+      "components/sortable-link-list.tsx",
+      "app/app/compose/[listId]/page.tsx",
+      "app/api/lists/route.ts",
+      "app/api/lists/[listId]/route.ts",
+      "lib/rtdb.ts"
+    ],
+    "acceptableDirs": ["lib", "components", "app/app/compose", "app/api/lists"]
+  },
+  {
+    "id": "analytics-csv-export-feature",
+    "kind": "feature",
+    "query": "Plan adding a CSV export button for analytics so signed-in users can download views, visitors, clicks, top referrers, and per-link click counts.",
+    "searchTerm": "getListAnalytics",
+    "relevant": [
+      "lib/analytics.ts",
+      "app/api/analytics/route.ts",
+      "app/api/lists/[listId]/analytics/route.ts",
+      "app/app/analytics/page.tsx",
+      "app/app/analytics/[listId]/page.tsx",
+      "lib/types.ts"
+    ],
+    "acceptableDirs": ["lib", "app/api/analytics", "app/api/lists", "app/app/analytics"]
+  },
+  {
+    "id": "duplicate-url-validation-feature",
+    "kind": "feature",
+    "query": "Plan preventing duplicate URLs in a list across draft editing, publish validation, and saved-list update validation.",
+    "searchTerm": "normalizeUrl",
+    "relevant": [
+      "hooks/use-draft.ts",
+      "components/url-input.tsx",
+      "app/app/compose/page.tsx",
+      "app/app/compose/[listId]/page.tsx",
+      "app/api/lists/route.ts",
+      "app/api/lists/[listId]/route.ts",
+      "lib/schemas/shared.ts",
+      "lib/url.ts"
+    ],
+    "acceptableDirs": ["hooks", "components", "app/app/compose", "app/api/lists", "lib"]
+  }
+]

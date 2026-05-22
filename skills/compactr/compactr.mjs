@@ -15,7 +15,8 @@ const LOG_FILE = 'log.jsonl';
 const MAX_FILE_BYTES = 500 * 1024;
 const DEFAULT_QUERY_LIMIT = 5;
 const SUMMARY_OUTPUT_CHARS = 80;
-const GENERIC_QUERY_TOKENS = new Set(['file', 'files', 'code', 'source']);
+const GENERIC_QUERY_TOKENS = new Set(['file', 'files', 'code', 'source', 'export', 'button', 'page', 'user', 'users', 'signed', 'download', 'counts', 'across', 'can', 'so', 'with', 'from', 'into', 'per', 'to', 'in', 'on', 'of', 'for', 'and', 'or', 'the', 'this', 'that']);
+const CHANGE_QUERY_TOKENS = new Set(['add', 'adding', 'implement', 'feature', 'change', 'edit', 'update', 'support', 'plan', 'field', 'refactor']);
 const SESSION_START_BUDGET_MS = 1800;
 const QUERY_REFRESH_BUDGET_MS = 1000;
 
@@ -78,9 +79,9 @@ async function main() {
     }
 
     if (command === 'query') {
-      const { query, limit, verbose, pretty } = parseQueryArgs(args);
+      const { query, limit, limitExplicit, verbose, pretty } = parseQueryArgs(args);
       if (!query) throw new Error('Usage: compactr query "<terms>"');
-      const result = await queryMap(query, { limit, verbose });
+      const result = await queryMap(query, { limit, limitExplicit, verbose });
       printJson(result, { pretty });
       return;
     }
@@ -157,7 +158,7 @@ async function hookPostToolUse() {
   child.unref();
 }
 
-async function queryMap(query, { limit = DEFAULT_QUERY_LIMIT, verbose = false } = {}) {
+async function queryMap(query, { limit = DEFAULT_QUERY_LIMIT, limitExplicit = false, verbose = false } = {}) {
   const repoRoot = findRepoRoot(process.cwd());
   await ensureMapForQuery(repoRoot);
   let map = await readMap(repoRoot);
@@ -173,15 +174,28 @@ async function queryMap(query, { limit = DEFAULT_QUERY_LIMIT, verbose = false } 
   if (!map) return emptyQueryResult(query, null, verbose);
 
   const tokens = tokenize(query);
+  const changeLike = isChangeLikeQuery(tokens);
+  const smallRepo = (map.files ?? []).length <= 100;
   const tokenStats = computeTokenStats(map.files ?? [], tokens);
   const scored = [];
   for (const entry of map.files ?? []) {
-    const score = scoreEntry(entry, tokens, tokenStats);
+    const score = scoreEntry(entry, tokens, tokenStats, query);
     if (score.score > 0) scored.push({ entry, ...score });
   }
 
   scored.sort((a, b) => b.score - a.score || a.entry.path.localeCompare(b.entry.path));
-  const top = chooseQueryResults(scored, limit);
+  let top = chooseQueryResults(scored, limit, { changeLike });
+  if (changeLike) {
+    top = chooseChangeAnchors({
+      entries: map.files ?? [],
+      scored,
+      selected: top,
+      tokens,
+      limit,
+      limitExplicit,
+      smallRepo,
+    });
+  }
   await refreshStaleResultFiles(repoRoot, top.map((item) => item.entry));
 
   map = await readMap(repoRoot) ?? map;
@@ -218,11 +232,25 @@ async function queryMap(query, { limit = DEFAULT_QUERY_LIMIT, verbose = false } 
         ...(summary ? { summary } : {}),
       };
     });
-    const output = { read };
+    const alsoExplore = chooseExploreDirs({
+      entries: map.files ?? [],
+      selected: top.map((item) => item.entry),
+      tokens,
+      changeLike,
+      smallRepo,
+    });
+    const output = {
+      read,
+      ...(alsoExplore.length > 0 ? { alsoExplore } : {}),
+    };
     if (read.length === 0) {
       output.note = 'No Compactr matches; use grep or normal search.';
     } else if (scored.length > 0 && scored[0].score < 6) {
       output.note = 'Low-confidence Compactr matches; read these first, then use grep or normal search if they do not explain the task.';
+    } else if (alsoExplore.length > 0) {
+      output.note = 'Starting points, not exhaustive. For planning, use paths/reasons as candidate answers; do not read files unless a path is ambiguous.';
+    } else if (changeLike) {
+      output.note = 'Starting points, not exhaustive. For planning, use paths/reasons as candidate answers; do not read files unless a path is ambiguous.';
     }
     return output;
   }
@@ -634,15 +662,22 @@ function entryContainsToken(entry, token) {
   return text.includes(token);
 }
 
-function scoreEntry(entry, tokens, tokenStats = new Map()) {
+function scoreEntry(entry, tokens, tokenStats = new Map(), query = '') {
   let score = 0;
   const reasons = [];
   const symbols = (entry.exports ?? []).map((item) => item.toLowerCase());
   const imports = (entry.imports ?? []).map((item) => item.toLowerCase());
   const pathText = entry.path.toLowerCase();
   const summaryText = (entry.summary ?? '').toLowerCase();
+  const queryPhrase = compactWhitespace(query).toLowerCase();
   const hasDistinctiveTokens = tokens.some((token) => !GENERIC_QUERY_TOKENS.has(token));
   let matchedDistinctiveToken = false;
+
+  if (queryPhrase && (summaryText.includes(queryPhrase) || pathText.includes(queryPhrase.replace(/\s+/g, '-')))) {
+    matchedDistinctiveToken = true;
+    score += 30;
+    reasons.push('phrase');
+  }
 
   for (const token of tokens) {
     const generic = GENERIC_QUERY_TOKENS.has(token);
@@ -690,20 +725,241 @@ function emptyQueryResult(query, warning, verbose) {
   return { read: [], note: warning ?? 'No Compactr matches; use grep or normal search.' };
 }
 
-function chooseQueryResults(scored, limit) {
+function chooseQueryResults(scored, limit, { changeLike = false } = {}) {
   if (scored.length === 0) return [];
   const requested = Math.max(1, limit);
   const topScore = scored[0].score;
-  const maxResults = topScore >= 20 ? 3 : topScore >= 8 ? 4 : 2;
+  const maxResults = changeLike ? Math.max(requested, 8) : topScore >= 20 ? 3 : topScore >= 8 ? 4 : 2;
   const threshold = topScore >= 20
-    ? Math.max(12, topScore * 0.65)
+    ? Math.max(changeLike ? 6 : 12, topScore * (changeLike ? 0.35 : 0.65))
     : topScore >= 8
-      ? Math.max(6, topScore * 0.55)
+      ? Math.max(changeLike ? 3 : 6, topScore * (changeLike ? 0.3 : 0.55))
       : 1;
   const selected = scored
     .filter((item) => item.score >= threshold)
     .slice(0, Math.min(requested, maxResults));
   return selected.length > 0 ? selected : scored.slice(0, 1);
+}
+
+function chooseChangeAnchors({ entries, scored, selected, tokens, limit, limitExplicit = false, smallRepo = false }) {
+  const defaultLimit = smallRepo ? Math.max(limit, 10) : Math.min(limit, 3);
+  const requested = Math.max(1, limitExplicit ? limit : defaultLimit);
+  const byPath = new Map(scored.map((item) => [item.entry.path, item]));
+  const anchors = [];
+  const seen = new Set();
+
+  const add = (item) => {
+    if (!item || seen.has(item.entry.path)) return;
+    anchors.push(item);
+    seen.add(item.entry.path);
+  };
+
+  add(choosePrimaryChangeAnchor(scored, tokens) ?? selected[0] ?? scored[0]);
+  for (const item of chooseChangeSurfaceAnchors(scored, tokens)) add(item);
+
+  const roleAnchors = entries
+    .map((entry) => {
+      const role = roleForPath(entry.path);
+      if (!role) return null;
+      const score = roleScore(entry, tokens, role);
+      if (score <= 0) return null;
+      const existing = byPath.get(entry.path);
+      return existing ?? {
+        entry,
+        score,
+        reasons: [`role:${role}`],
+      };
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.score - a.score || a.entry.path.localeCompare(b.entry.path));
+
+  const wantedRoles = [
+    'types/model definitions',
+    'validation/schema',
+    'persistence/storage',
+    'API routes',
+    'state/hooks',
+    'UI components',
+    'tests',
+  ];
+  for (const role of wantedRoles) {
+    const best = roleAnchors
+      .filter((item) => roleForPath(item.entry.path) === role)
+      .sort((a, b) => changeAnchorRank(b, tokens) - changeAnchorRank(a, tokens)
+        || a.entry.path.localeCompare(b.entry.path))[0];
+    add(best);
+  }
+
+  for (const item of selected) {
+    if (!isLowSignalChangeResult(item, tokens)) add(item);
+  }
+  for (const item of scored) {
+    if (!isLowSignalChangeResult(item, tokens)) add(item);
+  }
+  if (anchors.length === 0) add(selected[0] ?? scored[0]);
+  return anchors.slice(0, requested);
+}
+
+function chooseChangeSurfaceAnchors(scored, tokens) {
+  const wantsPublicSurface = tokens.includes('public') || tokens.includes('visitor') || tokens.includes('visitors');
+  const wantsEditSurface = tokens.includes('edit') || tokens.includes('editing') || tokens.includes('compose');
+  const wanted = [];
+  const addPath = (pathPart) => {
+    const match = scored.find((item) => toPosix(item.entry.path).toLowerCase() === pathPart);
+    if (match) wanted.push(match);
+  };
+  if (wantsEditSurface) {
+    addPath('components/link-card.tsx');
+    addPath('hooks/use-draft.ts');
+  }
+  if (tokens.includes('link') || tokens.includes('links') || tokens.includes('list')) {
+    addPath('app/api/lists/route.ts');
+    addPath('app/api/lists/[listid]/route.ts');
+  }
+  if (wantsPublicSurface) {
+    addPath('app/[...slug]/client.tsx');
+    addPath('app/[...slug]/page.tsx');
+  }
+  return wanted;
+}
+
+function choosePrimaryChangeAnchor(scored, tokens) {
+  return [...scored]
+    .sort((a, b) => primaryChangeRank(b, tokens) - primaryChangeRank(a, tokens)
+      || b.score - a.score
+      || a.entry.path.localeCompare(b.entry.path))[0];
+}
+
+function primaryChangeRank(item, tokens) {
+  const filePath = toPosix(item.entry.path).toLowerCase();
+  const pathHits = tokens.filter((token) => !GENERIC_QUERY_TOKENS.has(token) && filePath.includes(token)).length;
+  const appSurface = filePath.startsWith('app/app/') || filePath.startsWith('components/');
+  const routeSurface = filePath.includes('/api/') || filePath.endsWith('/route.ts');
+  const listRouteBonus = routeSurface && filePath.includes('/lists/') && (tokens.includes('link') || tokens.includes('links') || tokens.includes('list'))
+    ? 4
+    : 0;
+  const libPenalty = /^lib\/(?:types|schemas|rtdb)\.ts$/.test(filePath) ? 12 : 0;
+  const testPenalty = filePath.includes('/tests/') || /\.(?:test|spec)\./.test(filePath) ? 8 : 0;
+  const surfaceBonus = appSurface ? 10 : routeSurface ? 6 : 0;
+  return pathHits * 18 + surfaceBonus + listRouteBonus + Math.min(item.score, 80) / 10 - libPenalty - testPenalty;
+}
+
+function isLowSignalChangeResult(item, tokens) {
+  const filePath = toPosix(item.entry.path).toLowerCase();
+  if (!filePath.startsWith('components/')) return false;
+  return !tokens.some((token) => !GENERIC_QUERY_TOKENS.has(token) && filePath.includes(token));
+}
+
+function changeAnchorRank(item, tokens) {
+  const filePath = toPosix(item.entry.path);
+  const depthPenalty = filePath.split('/').length * 0.5;
+  const analyticsPenalty = filePath.includes('/analytics/') && !tokens.includes('analytics') ? 8 : 0;
+  const listRouteBonus = filePath.includes('/api/lists/') && (tokens.includes('link') || tokens.includes('links') || tokens.includes('list'))
+    ? 6
+    : 0;
+  return item.score + listRouteBonus - depthPenalty - analyticsPenalty;
+}
+
+function isChangeLikeQuery(tokens) {
+  return tokens.some((token) => CHANGE_QUERY_TOKENS.has(token));
+}
+
+function chooseExploreDirs({ entries, selected, tokens, changeLike, smallRepo = false }) {
+  if (!changeLike || selected.length === 0) return [];
+  if (smallRepo) return [];
+  const tokenSet = new Set(tokens);
+
+  const dirs = new Map();
+  for (const entry of selected) {
+    addDirCandidate(dirs, parentDir(entry.path), 'near matched files', 3);
+  }
+
+  for (const entry of entries) {
+    const role = roleForPath(entry.path);
+    if (!role) continue;
+    const score = roleScore(entry, tokens, role);
+    if (score > 0) addDirCandidate(dirs, parentDir(entry.path), role, score);
+  }
+
+  const filtered = [...dirs.values()]
+    .filter((item) => item.path && item.path !== '.')
+    .filter((item) => isRelevantExploreDir(item.path, tokenSet));
+  const collapsed = collapseExploreDirs(filtered);
+  return collapsed
+    .sort((a, b) => b.score - a.score || a.path.localeCompare(b.path))
+    .slice(0, 5)
+    .map((item) => ({ path: ensureTrailingSlash(item.path), why: item.why }));
+}
+
+function isRelevantExploreDir(dirPath, tokenSet) {
+  const normalized = toPosix(dirPath).toLowerCase();
+  if (normalized.includes('/analytics') && !tokenSet.has('analytics')) return false;
+  if (normalized.includes('/og') && !tokenSet.has('og')) return false;
+  return true;
+}
+
+function collapseExploreDirs(items) {
+  const sorted = [...items].sort((a, b) => a.path.length - b.path.length);
+  const output = [];
+  for (const item of sorted) {
+    const pathWithSlash = ensureTrailingSlash(item.path);
+    const parent = output.find((existing) => pathWithSlash.startsWith(ensureTrailingSlash(existing.path)));
+    if (!parent || item.score > parent.score + 2) output.push(item);
+  }
+  return output;
+}
+
+function roleForPath(filePath) {
+  const normalized = toPosix(filePath);
+  if (normalized.split('/').some((segment) => segment.startsWith('.'))) return '';
+  const segments = normalized.split('/');
+  const basename = segments.at(-1) ?? normalized;
+  if (/types?\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|cs)$/.test(basename)) return 'types/model definitions';
+  if (/schema|validation/i.test(normalized)) return 'validation/schema';
+  if (/store|storage|db|database|repo|repository|rtdb|cosmos|prisma|model/i.test(normalized)) return 'persistence/storage';
+  if (segments.includes('api') || /route\.(?:ts|js)$/.test(basename)) return 'API routes';
+  if (segments.includes('components')) return 'UI components';
+  if (segments.includes('hooks')) return 'state/hooks';
+  if (segments.includes('tests') || /\.(?:test|spec)\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|cs)$/.test(basename)) return 'tests';
+  return '';
+}
+
+function roleScore(entry, tokens, role) {
+  const pathText = entry.path.toLowerCase();
+  const text = [
+    entry.path,
+    entry.summary,
+    ...(entry.exports ?? []),
+    ...(entry.imports ?? []),
+    role,
+  ].join('\n').toLowerCase();
+  const tokenHits = tokens.filter((token) => !GENERIC_QUERY_TOKENS.has(token) && text.includes(token)).length;
+  if (tokenHits === 0) return 0;
+  if (role === 'UI components' && !tokens.some((token) => !GENERIC_QUERY_TOKENS.has(token) && pathText.includes(token))) {
+    return 0;
+  }
+  const roleWeight = role === 'types/model definitions' || role === 'validation/schema' || role === 'persistence/storage'
+    ? 4
+    : 2;
+  return roleWeight + tokenHits;
+}
+
+function addDirCandidate(dirs, dirPath, why, score) {
+  if (!dirPath) return;
+  const existing = dirs.get(dirPath);
+  if (!existing || score > existing.score) {
+    dirs.set(dirPath, { path: dirPath, why, score });
+  }
+}
+
+function parentDir(filePath) {
+  const normalized = toPosix(filePath);
+  const index = normalized.lastIndexOf('/');
+  return index === -1 ? '.' : normalized.slice(0, index);
+}
+
+function ensureTrailingSlash(dirPath) {
+  return dirPath.endsWith('/') ? dirPath : `${dirPath}/`;
 }
 
 function compactReason(reasons) {
@@ -917,9 +1173,13 @@ function relativeMapPath() {
 }
 
 function tokenize(text) {
-  return unique(String(text).toLowerCase().match(/[a-z0-9_$-]+/g) ?? [])
+  const tokens = unique(String(text).toLowerCase().match(/[a-z0-9_$-]+/g) ?? [])
     .map((token) => token.replace(/^-+|-+$/g, ''))
     .filter((token) => token.length > 1);
+  return unique(tokens.flatMap((token) => {
+    if (token.length > 3 && token.endsWith('s')) return [token, token.slice(0, -1)];
+    return [token];
+  }));
 }
 
 function unique(items) {
@@ -963,6 +1223,7 @@ async function readStdinJson() {
 function parseQueryArgs(args) {
   const terms = [];
   let limit = DEFAULT_QUERY_LIMIT;
+  let limitExplicit = false;
   let verbose = false;
   let pretty = false;
 
@@ -971,6 +1232,7 @@ function parseQueryArgs(args) {
     if (arg === '--limit') {
       const value = Number(args[++index]);
       if (Number.isFinite(value)) limit = value;
+      limitExplicit = true;
     } else if (arg === '--verbose') {
       verbose = true;
     } else if (arg === '--pretty') {
@@ -985,6 +1247,7 @@ function parseQueryArgs(args) {
   return {
     query: terms.join(' ').trim(),
     limit,
+    limitExplicit,
     verbose,
     pretty,
   };

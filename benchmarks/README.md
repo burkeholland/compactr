@@ -9,7 +9,9 @@ This folder contains the benchmark runners and golden task sets for measuring Co
 | `token-benchmark.mjs` | Compares discovery-token cost for Compactr, `grep-files`, and `grep-lines`; optional `--workflow` estimates file-read cost. |
 | `quality-benchmark.mjs` | Deterministic regression benchmark against golden relevant files and acceptable directories. |
 | `ai-benchmark.mjs` | Calls `copilot -p` to choose files from each discovery method, then scores the AI-selected files. |
+| `urlist-agent-benchmark.mjs` | Clones `burkeholland/urlist`, disables pushes in the clone, verifies hook map creation, runs real Copilot model comparisons with and without Compactr, and emits JSON plus HTML dashboard results. |
 | `compactr-quality.json` | Small golden set for this repository. |
+| `urlist-quality.json` | Golden task set for `burkeholland/urlist`. |
 | `vscode-quality.json` | Golden set for a local `microsoft/vscode` checkout. |
 
 ## Run token benchmark
@@ -38,6 +40,23 @@ node .\benchmarks\ai-benchmark.mjs --repo C:\vscode-bench --golden .\benchmarks\
 ```
 
 The AI benchmark calls `copilot -p`, asks Copilot which discovered files it would read first, and scores those selections against the same golden tasks. Use this for sampling agent behavior; it is slower, spends Copilot requests, and can vary run to run.
+
+## Run urlist real-agent benchmark
+
+```powershell
+node .\benchmarks\urlist-agent-benchmark.mjs --models claude-sonnet-4.6,gpt-5.5,claude-opus-4.7 --runs 1
+node .\benchmarks\urlist-agent-benchmark.mjs --models gpt-5.5 --max-tasks 1 --runs 1
+node .\benchmarks\urlist-agent-benchmark.mjs --models gpt-5.5 --task-ids add-link-notes-feature --runs 1
+node .\benchmarks\urlist-agent-benchmark.mjs --benchmark-mode candidate --models gpt-5.5 --max-tasks 1 --runs 1
+```
+
+The runner uses only `burkeholland/urlist`. It clones into `.bench-cache\urlist`, checks out a pinned commit, and sets the clone's push URL to `DISABLED_BY_COMPACTR_BENCHMARK` before running anything. The default `cold-start` benchmark gives Copilot only the task: compactr mode instructs it to query Compactr before broad search, while baseline mode forbids Compactr and `.compactr`. `--benchmark-mode candidate` keeps the older precomputed-candidate benchmark. It compares `compactr` mode against `baseline` mode, resets the clone between each Copilot run, records Copilot token summaries, the JSONL `result.usage` object, transcript/tool signals, and updates:
+
+- `benchmarks\results\urlist-agent-dashboard.html`
+- `benchmarks\results\urlist-agent-history.json`
+- `benchmarks\results\urlist-agent-latest.json`
+
+The dashboard is a rolling tabular view with drill-in details for each run. It shows Copilot-reported AI Credits plus input, cached input, output, and total tokens from the CLI token summary. Cost comparisons prefer AI Credits because cached tokens are not equivalent to uncached input; token totals are still shown separately. When Copilot does not report input/total tokens, token comparisons use the larger of task-relevant observed transcript tokens and the rough prompt-plus-read estimate so parser undercounts do not decide winners. It also shows whether Compactr appears in the transcript and how many tool calls were observed. It reports whatever happened; it does not fabricate missing usage or quality numbers.
 
 ## Golden task format
 

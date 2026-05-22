@@ -1,1 +1,3 @@
 .compactr/
+.bench-cache/
+benchmarks/results/

@@ -1,6 +1,6 @@
 ---
 name: compactr
-description: Repository context index for semantic file discovery. Use this before broad grep, glob, find, or code searches when deciding which files to read. Query the Compactr map first, then read only the files it returns unless the results are empty or insufficient.
+description: Repository context index for semantic file discovery. Use this before broad grep, glob, find, or code searches when deciding which files to read. Query the Compactr map first, then read the smallest useful subset of returned files unless the results are empty or insufficient.
 ---
 
 # Compactr
@@ -38,18 +38,20 @@ On macOS/Linux, use `/` path separators.
 ## Workflow
 
 1. Run `query "<task terms>"` before broad search.
-2. If `read` contains files, read those files first.
-3. Prefer results with strong reasons like `symbol`, `import`, or `path` matches.
-4. If `read` is empty, the output has a low-confidence note, or the returned files do not explain the task, immediately continue with normal search tools.
-5. If the map is missing or stale, `query` refreshes it opportunistically. Use `build --force` only when the map looks wrong.
-6. Use `status` to inspect map age, indexed files, skipped files, last build duration, and lock state.
+2. If the task is planning or file discovery, use `read` paths and reasons as candidate answers; do not read files unless a returned path is ambiguous or contradictory.
+3. If implementation requires code details, read only the strongest 1-3 matches first.
+4. Prefer results with strong reasons like `symbol`, `import`, or `path` matches.
+5. Use `alsoExplore` as cheap directory/neighborhood hints for narrow follow-up search when the first files do not explain the task.
+6. If `read` is empty, the output has a low-confidence note, or the returned files do not explain the task, immediately continue with normal search tools.
+7. If the map is missing or stale, `query` refreshes it opportunistically. Use `build --force` only when the map looks wrong.
+8. Use `status` to inspect map age, indexed files, skipped files, last build duration, and lock state.
 
 ## Output
 
-`query` returns a compact ranked reading plan by default:
+`query` returns compact ranked starting points by default:
 
 ```json
-{"read":[{"path":"src/auth/session.ts","why":"symbol:createSession; import:jwt","summary":"Session helpers for auth tokens."}]}
+{"read":[{"path":"src/auth/session.ts","why":"symbol:createSession; import:jwt","summary":"Session helpers for auth tokens."}],"alsoExplore":[{"path":"src/auth/","why":"near matched files"}],"note":"Starting points, not exhaustive. For planning, use paths/reasons as candidate answers; do not read files unless a path is ambiguous."}
 ```
 
 When Compactr has no useful match, it returns an explicit fallback note:
